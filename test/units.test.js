@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open as openFile, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { COMMANDS, helpText, parseCommand } from '../src/commands.js'
 import { composePrompt, ownText, replyInfo } from '../src/inbound.js'
 import { bootstrapEncryption, loadLogin, trackCalls, whileRateLimited } from '../src/matrix.js'
-import { editContent, mediaKind, textContent } from '../src/outbound.js'
+import { MAX_FILE_BYTES } from '../src/constants.js'
+import { createOutbound, editContent, mediaKind, textContent } from '../src/outbound.js'
 import { parseAnswer, questionReactions, questionText } from '../src/prompts.js'
 import { childLevels, commandStates, serverOf } from '../src/spaces.js'
 import { openState } from '../src/state.js'
@@ -41,7 +42,7 @@ test('long text is split on paragraph boundaries, and text without spaces (CJK) 
 })
 
 test('local images in an answer are found outside code', () => {
-  assert.deepEqual(localImagePaths('![a](/tmp/a.png) `![b](/tmp/b.png)` ![c](file:///tmp/c%20d.png) ![d](https://x/d.png)\n```\n![e](/tmp/e.png)\n```'), ['/tmp/a.png', '/tmp/c d.png'])
+  assert.deepEqual(localImagePaths('![a](/tmp/a.png) `![b](/tmp/b.png)` ![c](file:///tmp/c%20d.png) ![d](https://x/d.png) ![e](/etc/passwd)\n```\n![f](/tmp/e.png)\n```'), ['/tmp/a.png', '/tmp/c d.png'])
 })
 
 test('commands take ! or /, or a client\'s invocation block; a path stays a message', () => {
@@ -111,6 +112,36 @@ test('replies say whose message they answer, with the full text of a recorded se
   })
   assert.deepEqual(replyInfo({ sender: '@me:x', content: { body: 'mine' } }, { botId: '@bot:x', senderId: '@me:x' }).from, { role: 'sender' })
   assert.equal(replyInfo(undefined), undefined)
+})
+
+test('session files stay inside the workspace and inline images must be real images', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'files-'))
+  const workspace = join(root, 'ws')
+  await mkdir(workspace)
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0])
+  const inside = join(workspace, 'pic.png')
+  await writeFile(inside, png)
+  const fake = join(workspace, 'fake.png')
+  await writeFile(fake, 'not a picture')
+  const outside = join(root, 'secret.png')
+  await writeFile(outside, png)
+  const link = join(workspace, 'link.png')
+  await symlink(outside, link)
+  const big = join(workspace, 'big.bin')
+  const handle = await openFile(big, 'w')
+  await handle.truncate(MAX_FILE_BYTES + 1)
+  await handle.close()
+  const outbound = createOutbound({
+    requireMatrix: () => { throw new Error('not running') },
+    roomState: () => ({ out: Promise.resolve() }),
+    reportError: () => {},
+    messageOf: (error) => error?.message ?? String(error),
+  })
+  assert.deepEqual(await outbound.checkFiles([inside], { roots: [workspace], images: true }), [{ path: await realpath(inside), name: 'pic.png', size: png.length }])
+  await assert.rejects(outbound.checkFiles([outside], { roots: [workspace] }), /outside the session workspace/u)
+  await assert.rejects(outbound.checkFiles([link], { roots: [workspace], images: true }), /outside the session workspace/u)
+  await assert.rejects(outbound.checkFiles([fake], { roots: [workspace], images: true }), /not an image/u)
+  await assert.rejects(outbound.checkFiles([big], { roots: [workspace] }), /larger than/u)
 })
 
 test('a picture becomes a prompt with the file kept on disk and an image attachment', async () => {
