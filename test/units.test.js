@@ -11,6 +11,7 @@ import { parseAnswer, questionReactions, questionText } from '../src/prompts.js'
 import { childLevels, commandStates, serverOf } from '../src/spaces.js'
 import { openState } from '../src/state.js'
 import { clip, localImagePaths, splitText, toHtml } from '../src/text.js'
+import { createSendTool } from '../tools.js'
 import { eventOfRequest } from '../src/turns.js'
 
 test('Markdown answers become Matrix HTML, with raw HTML escaped', () => {
@@ -111,6 +112,14 @@ test('replies say whose message they answer, with the full text of a recorded se
   })
   assert.deepEqual(replyInfo({ sender: '@me:x', content: { body: 'mine' } }, { botId: '@bot:x', senderId: '@me:x' }).from, { role: 'sender' })
   assert.equal(replyInfo(undefined), undefined)
+})
+
+test('the matrix_send tool needs a session and sends as that session', async () => {
+  const sent = []
+  const tool = createSendTool(() => ({ async send(request) { sent.push(request); return { ok: true } } }))
+  assert.equal((await tool.execute({ room: '!r:x', text: 'hi' }, {})).code, 'failed')
+  await tool.execute({ room: '!r:x', text: 'hi', files: ['/w/a.png'] }, { agent: { session: { id: 's1' } } })
+  assert.deepEqual(sent, [{ to: '!r:x', text: 'hi', files: ['/w/a.png'], from: { sessionId: 's1', label: 'session s1' } }])
 })
 
 test('a picture becomes a prompt with the file kept on disk and an image attachment', async () => {
